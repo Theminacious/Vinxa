@@ -1,0 +1,28 @@
+{
+  "name": "vinxa",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "bun run scripts/dev.ts",
+    "dev:web": "vite",
+    "dev:server": "bun --watch run server/index.ts",
+    "build": "vite build",
+    "start": "bun run build && bun run server/index.ts",
+    "model": "bun run scripts/fetch-model.ts base.en",
+    "model:small": "bun run scripts/fetch-model.ts small.en",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.1.14",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11"
+  }
+}
