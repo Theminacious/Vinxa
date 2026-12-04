@@ -1,4 +1,4 @@
-import type { Speaker } from '../../shared/types';
+import type { Channel } from '../../shared/types';
 
 export type SttState = 'connecting' | 'live' | 'error' | 'closed';
 
@@ -7,11 +7,11 @@ export type SttHandlers = {
    * `stable` is the part of the sentence already held steady by the on-device
    * engine; `text` is only the tail that is still changing.
    */
-  onPartial: (speaker: Speaker, text: string, stable?: string) => void;
-  onFinal: (speaker: Speaker, text: string, startSec: number, sid?: number) => void;
-  onStatus: (speaker: Speaker, state: SttState, detail?: string) => void;
+  onPartial: (speaker: Channel, text: string, stable?: string) => void;
+  onFinal: (speaker: Channel, text: string, startSec: number, sid?: number) => void;
+  onStatus: (speaker: Channel, state: SttState, detail?: string) => void;
   /** Audio in to text out, rolling average. On-device engine only. */
-  onLatency?: (speaker: Speaker, ms: number) => void;
+  onLatency?: (speaker: Channel, ms: number) => void;
 };
 
 export interface SttStream {
@@ -88,7 +88,7 @@ export class DeepgramStream implements SttStream {
   private done = false;
 
   constructor(
-    private readonly speaker: Speaker,
+    private readonly speaker: Channel,
     private readonly token: string,
     private readonly handlers: SttHandlers,
     private readonly options: { diarize?: boolean } = {},
@@ -234,7 +234,7 @@ export class AssemblyAiStream implements SttStream {
   private done = false;
 
   constructor(
-    private readonly speaker: Speaker,
+    private readonly speaker: Channel,
     private readonly token: string,
     private readonly handlers: SttHandlers,
   ) {}
@@ -312,7 +312,7 @@ export class AssemblyAiStream implements SttStream {
   }
 }
 
-type ScriptLine = { speaker: Speaker; text: string };
+type ScriptLine = { speaker: Channel; text: string };
 
 const SCRIPT: ScriptLine[] = [
   { speaker: 'you', text: "Okay, we're recording. Let's start with the launch timeline." },

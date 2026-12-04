@@ -1,10 +1,15 @@
-import type { TranscriptLine } from '../shared/types';
+import type { Speaker, TranscriptLine } from '../shared/types';
+import { lineSpeakerId, speakerName } from '../shared/speakers';
+import { ownerOf } from './tasks';
+
+/** A summarized action, with the speaker already resolved when it is known. */
+export type DraftAction = { text: string; owner: string | null };
 
 type Draft = {
   title: string;
   summary: string[];
   decisions: string[];
-  actions: string[];
+  actions: DraftAction[];
 };
 
 export type SummaryResult = Draft & { summarySource: 'llm' | 'heuristic' };
@@ -39,12 +44,12 @@ function stripTrailingPunctuation(text: string): string {
 }
 
 function splitSentences(lines: TranscriptLine[]) {
-  const out: { text: string; start: number }[] = [];
+  const out: { text: string; start: number; speakerId: string }[] = [];
   for (const line of lines) {
     const parts = line.text.split(/(?<=[.!?])\s+/);
     for (const part of parts) {
       const text = part.replace(/\s+/g, ' ').trim();
-      if (text.split(' ').length >= 3) out.push({ text, start: line.start });
+      if (text.split(' ').length >= 3) out.push({ text, start: line.start, speakerId: lineSpeakerId(line) });
     }
   }
   return out;
@@ -87,18 +92,44 @@ function dedupe(items: string[]): string[] {
   return out;
 }
 
-function heuristicNotes(lines: TranscriptLine[]): Draft {
+/**
+ * A typed name is identity; a diarized "Speaker 2" is a reliable voice label,
+ * so either can own an action. "You" and "Guest" are source labels, not
+ * people, and are never used to attribute one.
+ */
+function attributedOwner(speakerId: string, speakers: Speaker[]): string | null {
+  const speaker = speakers.find((item) => item.id === speakerId);
+  if (!speaker) return null;
+  const name = speaker.name.trim();
+  if (!name || name === 'You' || name === 'Guest') return null;
+  return speaker.isNamed || speaker.diarized ? name : null;
+}
+
+function heuristicNotes(lines: TranscriptLine[], speakers: Speaker[]): Draft {
   const sentences = splitSentences(lines);
 
   const decisions = dedupe(
     sentences.filter((s) => DECISION_RE.test(s.text)).map((s) => stripTrailingPunctuation(s.text)),
   ).slice(0, 5);
 
-  const actions = dedupe(
-    sentences
-      .filter((s) => ACTION_RE.test(s.text) && !DECISION_RE.test(s.text) && !VAGUE_ACTION_RE.test(s.text))
-      .map((s) => sentenceCase(stripTrailingPunctuation(s.text))),
-  ).slice(0, 6);
+  const actions: DraftAction[] = [];
+  const seenActions = new Set<string>();
+
+  for (const sentence of sentences) {
+    const text = stripTrailingPunctuation(sentence.text);
+    if (!ACTION_RE.test(text) || DECISION_RE.test(text) || VAGUE_ACTION_RE.test(text)) continue;
+
+    const cleaned = sentenceCase(text);
+    const key = cleaned.toLowerCase();
+    if (key.length < 8 || seenActions.has(key)) continue;
+    seenActions.add(key);
+
+    const spoken = ownerOf(text);
+    const owner = spoken && spoken !== 'You' ? spoken : attributedOwner(sentence.speakerId, speakers);
+    actions.push({ text: cleaned, owner });
+
+    if (actions.length >= 6) break;
+  }
 
   // Extractive summary: score sentences by the frequency of the words they use,
   // then keep the best few in the order they were said.
@@ -146,27 +177,16 @@ function asStringArray(value: unknown, limit: number): string[] {
     .slice(0, limit);
 }
 
-async function llmNotes(lines: TranscriptLine[]): Promise<Draft | null> {
+async function llmNotes(lines: TranscriptLine[], speakers: Speaker[]): Promise<Draft | null> {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) return null;
 
   const baseUrl = (process.env.OPENAI_BASE_URL ?? 'https://freebuff.com/api/v1/paid').replace(/\/$/, '');
   const model = process.env.OPENAI_MODEL ?? 'gpt-4o-mini';
 
-  const speakerIds = new Set(lines.filter((line) => line.speaker === 'you' && typeof line.sid === 'number').map((line) => line.sid));
-  const diarized = speakerIds.size > 1;
-
   const transcript = lines
     .slice(0, 1200)
-    .map((line) => {
-      const label =
-        diarized && line.speaker === 'you' && typeof line.sid === 'number'
-          ? `Speaker ${line.sid + 1}`
-          : line.speaker === 'you'
-            ? 'You'
-            : 'Guest';
-      return `[${mmss(line.start)}] ${label}: ${line.text}`;
-    })
+    .map((line) => `[${mmss(line.start)}] ${speakerName(line, speakers)}: ${line.text}`)
     .join('\n');
 
   const response = await fetch(`${baseUrl}/chat/completions`, {
@@ -186,6 +206,9 @@ async function llmNotes(lines: TranscriptLine[]): Promise<Draft | null> {
             'You turn meeting transcripts into notes. Reply with JSON only, shaped exactly like ' +
             '{"title": string, "summary": string[], "decisions": string[], "actions": string[]}. ' +
             'The title is at most six words. The summary is 3 to 5 sentences describing what was discussed and why. ' +
+            'Each line of the transcript is prefixed with its speaker name; use those names when saying who agreed, ' +
+            'requested or will do something. Labels such as "Speaker 1", "Speaker 2" and "Guest" are unverified engine ' +
+            'labels, not people: never turn one into a real name, and leave the owner out instead. ' +
             'Decisions are only things the group explicitly settled. Actions are concrete follow-ups; include the owner when the transcript says who. ' +
             'Never invent details that are not in the transcript. Use empty arrays when nothing was decided or agreed.',
         },
@@ -213,18 +236,18 @@ async function llmNotes(lines: TranscriptLine[]): Promise<Draft | null> {
     title,
     summary,
     decisions: asStringArray(parsed.decisions, 6),
-    actions: asStringArray(parsed.actions, 8),
+    actions: asStringArray(parsed.actions, 8).map((text) => ({ text, owner: ownerOf(text) })),
   };
 }
 
-export async function buildNotes(lines: TranscriptLine[]): Promise<SummaryResult> {
+export async function buildNotes(lines: TranscriptLine[], speakers: Speaker[] = []): Promise<SummaryResult> {
   if (process.env.OPENAI_API_KEY) {
     try {
-      const drafted = await llmNotes(lines);
+      const drafted = await llmNotes(lines, speakers);
       if (drafted) return { ...drafted, summarySource: 'llm' };
     } catch (error) {
       console.warn('[vinxa] LLM summary failed, using local summarizer:', error instanceof Error ? error.message : error);
     }
   }
-  return { ...heuristicNotes(lines), summarySource: 'heuristic' };
+  return { ...heuristicNotes(lines, speakers), summarySource: 'heuristic' };
 }

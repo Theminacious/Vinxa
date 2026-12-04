@@ -1,4 +1,4 @@
-import type { MeetingNotes, Speaker, SpeakerMerge } from '../shared/types';
+import type { MeetingNotes, SpeakerMerge } from '../shared/types';
 import { lineSpeakerId } from '../shared/speakers';
 import { getNotes, saveNotes } from './db';
 
@@ -27,14 +27,18 @@ export function renameSpeaker(noteId: string, speakerId: string, rawName: unknow
   const name = cleanName(rawName);
   if (!name) return { kind: 'invalid', error: 'A name is required' };
 
+  // Action owners that were filled from this speaker's label follow the rename.
+  // Only an exact match is rewritten, so a hand-typed owner is never touched.
+  const tasks = notes.tasks.map((task) => (task.owner === speaker.name ? { ...task, owner: name } : task));
+
   const updated: MeetingNotes = {
     ...notes,
+    tasks,
     speakers: notes.speakers.map((item) => (item.id === speakerId ? { ...item, name, isNamed: true } : item)),
   };
   saveNotes(updated);
   return { kind: 'ok', notes: updated };
 }
-
 /**
  * Merge one speaker into another. The transcript is rewritten in one place, so
  * every segment follows without touching each line by hand, and the old speaker
@@ -112,5 +116,3 @@ export function reassignLine(noteId: string, lineId: string, speakerId: string):
   saveNotes(updated);
   return { kind: 'ok', notes: updated };
 }
-
-export type { Speaker };

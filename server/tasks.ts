@@ -123,21 +123,28 @@ export function dueOf(text: string): string | null {
   return null;
 }
 
-export function tasksFromActions(actions: string[]): ActionTask[] {
+/** A summarized action, optionally already attributed to a named speaker. */
+export type ActionCandidate = string | { text: string; owner?: string | null };
+
+export function tasksFromActions(actions: ActionCandidate[]): ActionTask[] {
   const tasks: ActionTask[] = [];
   const seen = new Set<string>();
 
   for (const action of actions.slice(0, 12)) {
-    const text = action.replace(/\s+/g, ' ').trim();
+    const rawText = typeof action === 'string' ? action : action.text;
+    if (typeof rawText !== 'string') continue;
+    const text = rawText.replace(/\s+/g, ' ').trim();
     if (!text) continue;
     const key = text.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
 
+    const explicit = typeof action === 'string' ? null : action.owner ?? null;
+
     tasks.push({
       id: crypto.randomUUID(),
       text,
-      owner: ownerOf(text),
+      owner: explicit ?? ownerOf(text),
       due: dueOf(text),
       status: 'pending',
     });

@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react';
-import type { Speaker, SttEngine, TranscriptLine } from '../../shared/types';
-import { diarizedMic, lineLabel, mmss, speakerName } from '../lib/format';
+import { useEffect, useMemo, useRef } from 'react';
+import { buildSpeakers } from '../../shared/speakers';
+import type { Channel, SttEngine, TranscriptLine } from '../../shared/types';
+import { lineLabel, mmss, speakerName } from '../lib/format';
 import type { MicProcessing } from '../lib/capture';
 import type { MicHealth, useRecording } from '../lib/useRecording';
 import { Brand } from './Brand';
@@ -9,16 +10,16 @@ import { Waveform } from './Waveform';
 type Recorder = ReturnType<typeof useRecording>;
 
 const ENGINE_LABEL: Record<SttEngine, string> = {
-  deepgram: 'Streaming speech',
-  assemblyai: 'Streaming speech',
+  deepgram: 'Deepgram streaming',
+  assemblyai: 'AssemblyAI streaming',
   local: 'On-device speech',
   browser: 'Browser speech',
   demo: 'Sample conversation',
 };
 
 const ENGINE_HINT: Record<SttEngine, string> = {
-  deepgram: 'Each source is transcribed on its own socket, so speaker labels stay honest.',
-  assemblyai: 'Each source is transcribed on its own socket, so speaker labels stay honest.',
+  deepgram: 'Each source has its own socket, and voices are separated on both streams.',
+  assemblyai: 'Each source is transcribed on its own socket, but voices within a stream are not separated.',
   local: 'whisper.cpp is running on this machine — no key, speech only, about a second behind.',
   browser: "Your browser's recognizer is listening to the microphone only.",
   demo: 'Labelled sample call — not your audio.',
@@ -57,8 +58,8 @@ export function Live({ rec, onStop, onCancel }: Props) {
 
   const interim = rec.interim;
   const stable = rec.interimStable;
+  const speakers = useMemo(() => buildSpeakers(rec.lines), [rec.lines]);
   const hasTranscript = rec.lines.length > 0 || Boolean(interim.you) || Boolean(interim.guest);
-  const diarized = diarizedMic(rec.lines);
   const speechProblem =
     rec.status.you === 'error' || rec.status.guest === 'error'
       ? (rec.statusDetail.you ?? rec.statusDetail.guest)
@@ -70,6 +71,7 @@ export function Live({ rec, onStop, onCancel }: Props) {
 
   const finishing = rec.state === 'finishing';
   const showSave = rec.engine !== 'demo' && rec.lines.length > 0;
+  const separated = speakers.filter((speaker) => speaker.diarized).length;
 
   return (
     <div className="shell live-shell">
@@ -142,10 +144,10 @@ export function Live({ rec, onStop, onCancel }: Props) {
           )}
 
           {rec.lines.map((line) => (
-            <LineRow key={line.id} line={line} label={lineLabel(line, diarized)} />
+            <LineRow key={line.id} line={line} label={lineLabel(line, speakers)} />
           ))}
 
-          {(['you', 'guest'] as Speaker[]).map((speaker) =>
+          {(['you', 'guest'] as Channel[]).map((speaker) =>
             interim[speaker] || stable[speaker] ? (
               <InterimRow key={`interim-${speaker}`} speaker={speaker} text={interim[speaker]} stable={stable[speaker]} />
             ) : null,
@@ -177,10 +179,39 @@ export function Live({ rec, onStop, onCancel }: Props) {
               {mmss(rec.elapsed)}
             </p>
             <p className="rail-hint">{ENGINE_HINT[rec.engine]}</p>
+
+            {rec.engine === 'deepgram' &&
+              (rec.hinglish.state === 'live' ? (
+                <p className="rail-hint">
+                  Hinglish on — Gnani Prisma v3.0 re-writes the words, Deepgram keeps the speaker labels.{
+                    rec.hinglish.enhanced > 0
+                      ? ` ${rec.hinglish.enhanced} ${rec.hinglish.enhanced === 1 ? 'line' : 'lines'} re-transcribed so far.`
+                      : ''
+                  }
+                </p>
+              ) : rec.hinglish.state === 'connecting' ? (
+                <p className="rail-hint">Hinglish: connecting to Gnani…</p>
+              ) : rec.hinglish.state === 'unavailable' ? (
+                <p className="rail-hint">
+                  Hinglish unavailable — {rec.hinglish.detail ?? 'Gnani could not be reached'}. Deepgram text, speakers and
+                  timestamps are unchanged.
+                </p>
+              ) : rec.hinglish.detail ? (
+                <p className="rail-hint">Hinglish off — {rec.hinglish.detail}. Deepgram still separates speakers.</p>
+              ) : null)}
           </div>
 
-          {diarized && rec.engine === 'deepgram' && (
-            <p className="rail-tip">Two voices on this microphone — Deepgram split them into Speaker 1 and Speaker 2.</p>
+          {separated > 1 && (
+            <p className="rail-tip">
+              {separated} voices separated so far. Each keeps its own label; you can name them on the notes page.
+            </p>
+          )}
+
+          {rec.sources.tab && rec.engine !== 'deepgram' && (
+            <p className="rail-tip">
+              This engine does not separate voices, so every line from the shared tab is attributed to one Guest
+              source. Segments can be reassigned after the call.
+            </p>
           )}
 
           {rec.sources.tab && (
@@ -216,13 +247,15 @@ function LineRow({ line, label }: { line: TranscriptLine; label: string }) {
   return (
     <div className="line">
       <time>{mmss(line.start)}</time>
-      <span className={`chip ${line.speaker}`}>{label}</span>
+      <span className={`chip ${line.speaker}`} title={line.speaker === 'guest' ? 'Shared tab' : 'Microphone'}>
+        {label}
+      </span>
       <p>{line.text}</p>
     </div>
   );
 }
 
-function InterimRow({ speaker, text, stable }: { speaker: Speaker; text: string; stable: string }) {
+function InterimRow({ speaker, text, stable }: { speaker: Channel; text: string; stable: string }) {
   return (
     <div className="line interim">
       <time>--:--</time>

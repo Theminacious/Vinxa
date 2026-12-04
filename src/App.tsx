@@ -22,7 +22,14 @@ export default function App() {
     fetch('/api/config')
       .then((response) => response.json() as Promise<AppConfig>)
       .then(setConfig)
-      .catch(() => setConfig({ stt: 'none', local: false, llm: false }));
+      .catch(() =>
+        setConfig({
+          stt: 'none',
+          local: false,
+          llm: false,
+          hinglish: { available: false, model: 'prisma-v3.0', format: 'codemix', languages: 'hi-IN,en-IN', sources: [] },
+        }),
+      );
   }, []);
 
   useEffect(() => {

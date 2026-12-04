@@ -1,4 +1,4 @@
-import type { Speaker } from '../../shared/types';
+import type { Channel } from '../../shared/types';
 import type { SttHandlers, SttStream } from './stt';
 import { EnergyVad, SAMPLE_RATE } from './vad';
 
@@ -123,7 +123,7 @@ export class LocalWhisperStream implements SttStream {
   private recent: number[] = [];
 
   constructor(
-    private readonly speaker: Speaker,
+    private readonly speaker: Channel,
     private readonly handlers: SttHandlers,
   ) {}
 

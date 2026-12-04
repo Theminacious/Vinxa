@@ -1,9 +1,9 @@
-export type Speaker = 'you' | 'guest';
+export type Channel = 'you' | 'guest';
 
 export type TranscriptLine = {
   id: string;
   /** Which audio source the line came from. Not the same thing as its speaker. */
-  speaker: Speaker;
+  speaker: Channel;
   /**
    * Provider diarization index within its own stream. Present when the engine
    * separated voices; a number alone is never turned into a person's name.
@@ -14,6 +14,11 @@ export type TranscriptLine = {
   text: string;
   /** Seconds from the start of the recording. */
   start: number;
+  /**
+   * Set when a second engine re-transcribed this line's audio. The speaker id,
+   * source and timestamp still come from the diarizing engine.
+   */
+  textSource?: 'gnani';
 };
 
 export type MeetingSources = { mic: boolean; tab: boolean };
@@ -115,6 +120,19 @@ export type NoteSummary = {
   matches: number;
 };
 
+/**
+ * Gnani Prisma v3.0 is used for Hinglish text only. Streaming has no speaker
+ * labels, so it never replaces the diarizing engine — it only rewrites text on
+ * a line whose speaker Deepgram already established.
+ */
+export type HinglishConfig = {
+  available: boolean;
+  model: string;
+  format: 'codemix' | 'transliterate';
+  languages: string;
+  sources: ('mic' | 'tab')[];
+};
+
 export type AppConfig = {
   /**
    * The engine the app will use first. A cloud key is only reported here after
@@ -124,4 +142,6 @@ export type AppConfig = {
   /** whisper.cpp is installed with a model, so tab audio can be transcribed keylessly. */
   local: boolean;
   llm: boolean;
+  /** Present when the server knows how to relay Gnani Prisma v3.0. */
+  hinglish: HinglishConfig;
 };

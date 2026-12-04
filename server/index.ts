@@ -10,6 +10,7 @@ import {
   discardSession,
   getSession,
   listUnfinished,
+  patchLineText,
   sessionLines,
   validSessionId,
   type SessionLineInput,
@@ -17,10 +18,33 @@ import {
 import { buildNotes } from './summarize';
 import { warmLocalStt, localSttInfo, transcribePcm } from './localStt';
 import { isTaskStatus, tasksFromActions } from './tasks';
+import { buildSpeakers, lineSpeakerId } from '../shared/speakers';
+import {
+  mergeSpeakers,
+  reassignLine,
+  renameSpeaker,
+  undoMerge,
+  type SpeakerResult,
+} from './speakers';
 import { grantAssemblyToken, grantSttToken, preferredSttProvider } from './stt';
+import {
+  closeGnaniRelay,
+  gnaniRelayMessage,
+  gnaniSettings,
+  hinglishConfig,
+  openGnaniRelay,
+  type RelayData,
+} from './gnani';
+import type { ServerWebSocket } from 'bun';
 
 const PORT = Number(process.env.VINXA_PORT ?? 8787);
 const DIST = new URL('../dist/', import.meta.url).pathname;
+
+function speakerResponse(result: SpeakerResult): Response {
+  if (result.kind === 'missing') return json({ error: 'Notes not found' }, 404);
+  if (result.kind === 'invalid') return json({ error: result.error }, 400);
+  return json(result.notes);
+}
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -74,7 +98,10 @@ async function writeNotes(
   sources: { mic: boolean; tab: boolean },
   engine: SttEngine,
 ): Promise<MeetingNotes> {
-  const draft = await buildNotes(lines);
+  const normalized = lines.map((line) => ({ ...line, speakerId: lineSpeakerId(line) }));
+  const speakers = buildSpeakers(normalized);
+  const draft = await buildNotes(normalized, speakers);
+
   return {
     id: newNoteId(),
     title: draft.title,
@@ -85,7 +112,9 @@ async function writeNotes(
     summary: draft.summary,
     decisions: draft.decisions,
     tasks: tasksFromActions(draft.actions),
-    lines,
+    speakers,
+    merges: [],
+    lines: normalized,
     summarySource: draft.summarySource,
   };
 }
@@ -110,11 +139,17 @@ function sanitizeSessionLines(input: unknown): SessionLineInput[] {
     const ord = Number(line.ord);
     const sidRaw = Number(line.sid);
     const sid = Number.isInteger(sidRaw) && sidRaw >= 0 && sidRaw < 12 ? sidRaw : undefined;
+    const speakerId =
+      typeof line.speakerId === 'string' && /^(?:mic|tab|unknown)-\d{1,2}$/.test(line.speakerId)
+        ? line.speakerId
+        : undefined;
 
     out.push({
       id,
       speaker: line.speaker === 'guest' ? 'guest' : 'you',
       ...(sid === undefined ? {} : { sid }),
+      ...(speakerId === undefined ? {} : { speakerId }),
+      ...(line.textSource === 'gnani' ? { textSource: 'gnani' as const } : {}),
       text: text.slice(0, 2000),
       start: Number.isFinite(start) && start >= 0 ? Math.round(start * 10) / 10 : 0,
       ord: Number.isFinite(ord) && ord >= 0 ? Math.round(ord) : 0,
@@ -136,10 +171,16 @@ function sanitizeLines(input: unknown): TranscriptLine[] {
     const start = Number(line.start);
     const sidRaw = Number(line.sid);
     const sid = Number.isInteger(sidRaw) && sidRaw >= 0 && sidRaw < 12 ? sidRaw : undefined;
+    const speakerId =
+      typeof line.speakerId === 'string' && /^(?:mic|tab|unknown)-\d{1,2}$/.test(line.speakerId)
+        ? line.speakerId
+        : undefined;
     lines.push({
       id: typeof line.id === 'string' && line.id ? line.id : crypto.randomUUID(),
       speaker,
       ...(sid === undefined ? {} : { sid }),
+      ...(speakerId === undefined ? {} : { speakerId }),
+      ...(line.textSource === 'gnani' ? { textSource: 'gnani' as const } : {}),
       text: text.slice(0, 2000),
       start: Number.isFinite(start) && start >= 0 ? Math.round(start * 10) / 10 : 0,
     });
@@ -150,8 +191,48 @@ function sanitizeLines(input: unknown): TranscriptLine[] {
 const server = Bun.serve({
   port: PORT,
   hostname: '127.0.0.1',
-  async fetch(request) {
-    const { pathname } = new URL(request.url);
+  websocket: {
+    open(ws: ServerWebSocket<RelayData>) {
+      openGnaniRelay(ws);
+    },
+    message(ws: ServerWebSocket<RelayData>, message: string | Uint8Array) {
+      gnaniRelayMessage(ws, message);
+    },
+    close(ws: ServerWebSocket<RelayData>) {
+      closeGnaniRelay(ws);
+    },
+  },
+  async fetch(request, server): Promise<Response | undefined> {
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    // ---- Gnani Prisma v3.0 Hinglish relay: the key stays on this machine ----
+    if (pathname === '/api/gnani/stream') {
+      const settings = gnaniSettings();
+      if (!settings.enabled) return json({ error: 'Hinglish enhancement is not configured' }, 503);
+
+      const source = url.searchParams.get('source');
+      if (source !== 'mic' && source !== 'tab') return json({ error: 'Unknown audio source' }, 400);
+      if (!settings.sources.includes(source)) return json({ error: 'That source is not enhanced' }, 400);
+      if (url.searchParams.get('rate') !== String(settings.sampleRate)) {
+        return json({ error: 'Unsupported sample rate' }, 400);
+      }
+
+      // Only this app may open the relay, so another page cannot spend the key.
+      const origin = request.headers.get('origin');
+      if (origin) {
+        let sameOrigin = false;
+        try {
+          sameOrigin = new URL(origin).host === request.headers.get('host');
+        } catch {
+          sameOrigin = false;
+        }
+        if (!sameOrigin) return json({ error: 'Forbidden' }, 403);
+      }
+
+      const data: RelayData = { source, upstream: null, closed: false, timer: null };
+      return server.upgrade(request, { data }) ? undefined : json({ error: 'Upgrade failed' }, 400);
+    }
 
     if (pathname === '/api/health') return json({ ok: true });
 
@@ -163,6 +244,7 @@ const server = Bun.serve({
         stt: provider ?? (local ? 'local' : 'none'),
         local,
         llm: Boolean(process.env.OPENAI_API_KEY),
+        hinglish: hinglishConfig(),
       };
       return json(config);
     }
@@ -236,6 +318,25 @@ const server = Bun.serve({
 
     if (pathname === '/api/sessions/unfinished' && request.method === 'GET') {
       return json({ sessions: listUnfinished() });
+    }
+
+    // One saved line's words, replaced by a second engine. Speaker untouched.
+    const sessionLineMatch = pathname.match(/^\/api\/sessions\/([A-Za-z0-9_-]{8,64})\/lines\/([A-Za-z0-9_-]{1,64})$/);
+    if (sessionLineMatch && request.method === 'PATCH') {
+      let body: Record<string, unknown>;
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+
+      const text = typeof body.text === 'string' ? body.text.replace(/\s+/g, ' ').trim() : '';
+      if (!text) return json({ error: 'A transcript is required' }, 400);
+      if (body.textSource !== 'gnani') return json({ error: 'Unknown text source' }, 400);
+
+      return patchLineText(sessionLineMatch[1], sessionLineMatch[2], text.slice(0, 2000), 'gnani')
+        ? json({ updated: true, id: sessionLineMatch[2] })
+        : json({ error: 'That line is not open for updates' }, 404);
     }
 
     const sessionMatch = pathname.match(/^\/api\/sessions\/([A-Za-z0-9_-]{8,64})(\/lines|\/finalize)?$/);
@@ -346,6 +447,56 @@ const server = Bun.serve({
 
         const updated = patchTask(noteId, taskId, patch);
         return updated ? json(updated) : json({ error: 'Task not found' }, 404);
+      }
+
+      // /api/notes/:id/speakers/:speakerId — rename a person once, everywhere.
+      const speakerMatch = rest.match(/^([a-z0-9]{6,32})\/speakers\/((?:mic|tab|unknown)-\d{1,2})$/i);
+      if (speakerMatch && request.method === 'PATCH') {
+        let body: Record<string, unknown>;
+        try {
+          body = (await request.json()) as Record<string, unknown>;
+        } catch {
+          return json({ error: 'Invalid JSON body' }, 400);
+        }
+        return speakerResponse(renameSpeaker(speakerMatch[1], speakerMatch[2], body.name));
+      }
+
+      // /api/notes/:id/speakers/:speakerId/merge — fold a duplicate voice into one.
+      const mergeMatch = rest.match(/^([a-z0-9]{6,32})\/speakers\/((?:mic|tab|unknown)-\d{1,2})\/merge$/i);
+      if (mergeMatch && request.method === 'POST') {
+        let body: Record<string, unknown>;
+        try {
+          body = (await request.json()) as Record<string, unknown>;
+        } catch {
+          return json({ error: 'Invalid JSON body' }, 400);
+        }
+        const into = typeof body.into === 'string' ? body.into : '';
+        if (!/^(?:mic|tab|unknown)-\d{1,2}$/.test(into)) {
+          return json({ error: 'Choose a speaker to merge into' }, 400);
+        }
+        return speakerResponse(mergeSpeakers(mergeMatch[1], mergeMatch[2], into));
+      }
+
+      // /api/notes/:id/merges/:mergeId/undo — restore a merge that was wrong.
+      const undoMatch = rest.match(/^([a-z0-9]{6,32})\/merges\/([A-Za-z0-9-]{6,64})\/undo$/i);
+      if (undoMatch && request.method === 'POST') {
+        return speakerResponse(undoMerge(undoMatch[1], undoMatch[2]));
+      }
+
+      // /api/notes/:id/lines/:lineId — correct one segment's speaker.
+      const lineMatch = rest.match(/^([a-z0-9]{6,32})\/lines\/([A-Za-z0-9_-]{1,64})$/i);
+      if (lineMatch && request.method === 'PATCH') {
+        let body: Record<string, unknown>;
+        try {
+          body = (await request.json()) as Record<string, unknown>;
+        } catch {
+          return json({ error: 'Invalid JSON body' }, 400);
+        }
+        const speakerId = typeof body.speakerId === 'string' ? body.speakerId : '';
+        if (!/^(?:mic|tab|unknown)-\d{1,2}$/.test(speakerId)) {
+          return json({ error: 'Choose a speaker' }, 400);
+        }
+        return speakerResponse(reassignLine(lineMatch[1], lineMatch[2], speakerId));
       }
 
       const id = rest;

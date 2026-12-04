@@ -1,3 +1,4 @@
+import { speakerIdFor } from '../shared/speakers';
 import type { MeetingNotes, MeetingSources, RecordingSession, SttEngine, TranscriptLine } from '../shared/types';
 import { db, saveNotes } from './db';
 
@@ -31,11 +32,24 @@ db.exec(`
     ord INTEGER NOT NULL,
     speaker TEXT NOT NULL,
     sid INTEGER,
+    speaker_id TEXT,
     text TEXT NOT NULL,
     start_sec REAL NOT NULL,
+    text_source TEXT,
     PRIMARY KEY (session_id, line_id)
   );
 `);
+
+// Sessions recorded before speaker identity existed: add the column in place so
+// their saved lines still finalize (the id is then derived from source + sid).
+const lineColumns = db.prepare('PRAGMA table_info(session_lines)').all() as { name: string }[];
+if (!lineColumns.some((column) => column.name === 'speaker_id')) {
+  db.run('ALTER TABLE session_lines ADD COLUMN speaker_id TEXT');
+}
+// Lines re-transcribed by Gnani record which engine supplied the words.
+if (!lineColumns.some((column) => column.name === 'text_source')) {
+  db.run('ALTER TABLE session_lines ADD COLUMN text_source TEXT');
+}
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 /** A finalize that died mid-flight (server restart) is retried after this. */
@@ -57,6 +71,10 @@ export type SessionLineInput = {
   id: string;
   speaker: 'you' | 'guest';
   sid?: number;
+  /** Stable meeting-wide speaker identity, so it survives a crash too. */
+  speakerId?: string;
+  /** `gnani` when a Hinglish re-transcription replaced Deepgram's words. */
+  textSource?: 'gnani';
   text: string;
   start: number;
   ord: number;
@@ -82,12 +100,15 @@ const insertSession = db.prepare(`
 `);
 const selectSession = db.prepare('SELECT * FROM recording_sessions WHERE id = ?');
 const insertLine = db.prepare(`
-  INSERT OR IGNORE INTO session_lines (session_id, line_id, ord, speaker, sid, text, start_sec)
-  VALUES (?, ?, ?, ?, ?, ?, ?)
+  INSERT OR IGNORE INTO session_lines (session_id, line_id, ord, speaker, sid, speaker_id, text, start_sec, text_source)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 const countLines = db.prepare('SELECT COUNT(*) AS total FROM session_lines WHERE session_id = ?');
 const selectLines = db.prepare(
-  'SELECT line_id, speaker, sid, text, start_sec FROM session_lines WHERE session_id = ? ORDER BY ord ASC, start_sec ASC, line_id ASC',
+  'SELECT line_id, speaker, sid, speaker_id, text, start_sec, text_source FROM session_lines WHERE session_id = ? ORDER BY ord ASC, start_sec ASC, line_id ASC',
+);
+const updateLineText = db.prepare(
+  'UPDATE session_lines SET text = ?, text_source = ? WHERE session_id = ? AND line_id = ?',
 );
 const touchSession = db.prepare(`
   UPDATE recording_sessions
@@ -174,8 +195,12 @@ export function appendLines(
         line.ord,
         line.speaker,
         line.sid === undefined ? null : line.sid,
+        // Derive the identity here as well, so a recovered session exposes the
+        // same speaker ids the live transcript had.
+        line.speakerId ?? speakerIdFor(line.speaker === 'guest' ? 'tab' : 'mic', line.sid),
         line.text,
         line.start,
+        line.textSource ?? null,
       );
       saved += result.changes;
     }
@@ -194,14 +219,36 @@ export function appendLines(
 }
 
 function linesOf(id: string): TranscriptLine[] {
-  const rows = selectLines.all(id) as { line_id: string; speaker: string; sid: number | null; text: string; start_sec: number }[];
+  const rows = selectLines.all(id) as {
+    line_id: string;
+    speaker: string;
+    sid: number | null;
+    speaker_id: string | null;
+    text: string;
+    start_sec: number;
+    text_source: string | null;
+  }[];
   return rows.map((row) => ({
     id: row.line_id,
     speaker: row.speaker === 'guest' ? 'guest' : 'you',
     ...(typeof row.sid === 'number' ? { sid: row.sid } : {}),
+    ...(row.speaker_id ? { speakerId: row.speaker_id } : {}),
     text: row.text,
     start: Math.max(0, Math.round(Number(row.start_sec) * 10) / 10),
+    ...(row.text_source === 'gnani' ? { textSource: 'gnani' as const } : {}),
   }));
+}
+
+/**
+ * Replace one saved line's words after a second engine improved them. The
+ * speaker, source, timestamp and identity are untouched, and a finalized
+ * session is never rewritten: those lines already live inside the notes.
+ */
+export function patchLineText(id: string, lineId: string, text: string, textSource: 'gnani'): boolean {
+  if (!validSessionId(id)) return false;
+  const row = selectSession.get(id) as SessionRow | null;
+  if (!row || row.note_id || row.status !== 'live') return false;
+  return updateLineText.run(text, textSource, id, lineId).changes > 0;
 }
 
 export function getSession(id: string): RecordingSession | null {

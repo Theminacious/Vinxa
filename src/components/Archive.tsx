@@ -112,6 +112,7 @@ export function Archive({ onOpen }: Props) {
                         ? ` · ${note.doneCount}/${note.actionCount} done`
                         : ` · ${note.actionCount} ${note.actionCount === 1 ? 'action' : 'actions'}`
                       : ''}
+                    {note.speakerCount > 1 ? ` · ${note.speakerCount} speakers` : ''}
                     {note.engine === 'demo' ? ' · sample' : ''}
                   </span>
                 </span>

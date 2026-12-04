@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AppConfig, MeetingNotes, MeetingSources, Speaker, SttEngine, TranscriptLine } from '../../shared/types';
+import type { AppConfig, Channel, MeetingNotes, MeetingSources, SttEngine, TranscriptLine } from '../../shared/types';
+import { speakerIdFor } from '../../shared/speakers';
+import { pickReconcileTarget, type GnaniUtterance } from '../../shared/reconcile';
+import { HinglishStream, type HinglishState } from './gnani';
 import { BrowserSpeechStream, hasBrowserSpeech } from './browserSpeech';
 import { AudioCapture, describeMicError, type CaptureResult, type CaptureSource, type MicProcessing, type NoiseMode } from './capture';
 import { LocalWhisperStream } from './localWhisper';
@@ -20,10 +23,17 @@ export type RecordingOptions = {
 
 export type StartMode = 'live' | 'sample';
 
+/** Hinglish text enhancement: only ever rewrites words, never speakers. */
+export type HinglishStatus = {
+  state: HinglishState;
+  enhanced: number;
+  detail: string | null;
+};
+
 /** Rough health of the microphone signal, from the levels capture already sends. */
 export type MicHealth = 'idle' | 'ok' | 'quiet' | 'noisy';
 
-const EMPTY_INTERIM: Record<Speaker, string> = { you: '', guest: '' };
+const EMPTY_INTERIM: Record<Channel, string> = { you: '', guest: '' };
 
 /** ~3 s of audio at one level update per 128 ms chunk. */
 const HEALTH_WINDOW = 24;
@@ -47,26 +57,27 @@ export function useRecording() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [lines, setLines] = useState<TranscriptLine[]>([]);
-  const [interim, setInterim] = useState<Record<Speaker, string>>(EMPTY_INTERIM);
-  const [interimStable, setInterimStable] = useState<Record<Speaker, string>>(EMPTY_INTERIM);
-  const [levels, setLevels] = useState<Record<Speaker, number>>({ you: 0, guest: 0 });
+  const [interim, setInterim] = useState<Record<Channel, string>>(EMPTY_INTERIM);
+  const [interimStable, setInterimStable] = useState<Record<Channel, string>>(EMPTY_INTERIM);
+  const [levels, setLevels] = useState<Record<Channel, number>>({ you: 0, guest: 0 });
   const [micHealth, setMicHealth] = useState<MicHealth>('idle');
   const [latency, setLatency] = useState<number | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const [engine, setEngine] = useState<SttEngine>('browser');
   const [sources, setSources] = useState<MeetingSources>({ mic: false, tab: false });
-  const [status, setStatus] = useState<Record<Speaker, SttState>>({ you: 'closed', guest: 'closed' });
-  const [statusDetail, setStatusDetail] = useState<Record<Speaker, string | null>>({ you: null, guest: null });
+  const [status, setStatus] = useState<Record<Channel, SttState>>({ you: 'closed', guest: 'closed' });
+  const [statusDetail, setStatusDetail] = useState<Record<Channel, string | null>>({ you: null, guest: null });
   const [save, setSave] = useState<{ state: SaveState; pending: number }>({ state: 'saved', pending: 0 });
   const [micLost, setMicLost] = useState(false);
   const [micRetry, setMicRetry] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
   const [micProcessing, setMicProcessing] = useState<MicProcessing | null>(null);
   const [monitoring, setMonitoring] = useState(false);
+  const [hinglish, setHinglish] = useState<HinglishStatus>({ state: 'off', enhanced: 0, detail: null });
 
   const stateRef = useRef<RecorderState>('idle');
   const linesRef = useRef<TranscriptLine[]>([]);
-  const interimRef = useRef<Record<Speaker, string>>({ ...EMPTY_INTERIM });
-  const stableRef = useRef<Record<Speaker, string>>({ ...EMPTY_INTERIM });
+  const interimRef = useRef<Record<Channel, string>>({ ...EMPTY_INTERIM });
+  const stableRef = useRef<Record<Channel, string>>({ ...EMPTY_INTERIM });
   const micHistoryRef = useRef<number[]>([]);
   const micHealthRef = useRef<MicHealth>('idle');
   const engineRef = useRef<SttEngine>('browser');
@@ -83,6 +94,10 @@ export function useRecording() {
   const handlersRef = useRef<SttHandlers | null>(null);
   const captureHandlersRef = useRef<Parameters<AudioCapture['addMic']>[0] | null>(null);
   const micRetryingRef = useRef(false);
+  const hinglishRef = useRef<Record<'mic' | 'tab', HinglishStream | null>>({ mic: null, tab: null });
+  const hinglishStatesRef = useRef<Record<'mic' | 'tab', HinglishState>>({ mic: 'off', tab: 'off' });
+  const hinglishDetailRef = useRef<string | null>(null);
+  const enhancedRef = useRef(0);
 
   const setRecorderState = useCallback((next: RecorderState) => {
     stateRef.current = next;
@@ -107,6 +122,10 @@ export function useRecording() {
     stopTimer();
     micStreamRef.current?.close();
     guestStreamRef.current?.close();
+    hinglishRef.current.mic?.close();
+    hinglishRef.current.tab?.close();
+    hinglishRef.current = { mic: null, tab: null };
+    hinglishStatesRef.current = { mic: 'off', tab: 'off' };
     demoRef.current?.close();
     micStreamRef.current = null;
     guestStreamRef.current = null;
@@ -148,7 +167,94 @@ export function useRecording() {
     setMicRetry({ busy: false, error: null });
     setMicProcessing(null);
     setMonitoring(false);
+    hinglishRef.current = { mic: null, tab: null };
+    hinglishStatesRef.current = { mic: 'off', tab: 'off' };
+    hinglishDetailRef.current = null;
+    enhancedRef.current = 0;
+    setHinglish({ state: 'off', enhanced: 0, detail: null });
   }, []);
+
+  const publishHinglish = useCallback(() => {
+    const states = Object.values(hinglishStatesRef.current);
+    const state: HinglishState = states.includes('live')
+      ? 'live'
+      : states.includes('connecting')
+        ? 'connecting'
+        : states.includes('unavailable')
+          ? 'unavailable'
+          : 'off';
+    setHinglish({ state, enhanced: enhancedRef.current, detail: hinglishDetailRef.current });
+  }, []);
+
+  /**
+   * A Gnani transcript arrives after the line is already final. Timestamps and
+   * the speaker id stay exactly as Deepgram reported them; only the words may
+   * change, and only when the utterance maps to one unambiguous line.
+   */
+  const applyHinglish = useCallback(
+    (channel: Channel, utterance: GnaniUtterance) => {
+      const target = pickReconcileTarget(linesRef.current, channel, utterance);
+      if (!target || utterance.text === target.text) return;
+
+      linesRef.current = linesRef.current.map((line) =>
+        line.id === target.id ? { ...line, text: utterance.text, textSource: 'gnani' as const } : line,
+      );
+      setLines(linesRef.current);
+      enhancedRef.current += 1;
+      publishHinglish();
+
+      const session = sessionRef.current;
+      if (!session) return;
+
+      // The line may still be sitting in the save queue; one retry covers that.
+      const patch = (attempt: number) => {
+        void fetch(`/api/sessions/${session.id}/lines/${target.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: utterance.text, textSource: 'gnani' }),
+        })
+          .then((response) => {
+            if (!response.ok && attempt === 0 && response.status === 404) {
+              window.setTimeout(() => patch(1), 1200);
+            }
+          })
+          .catch(() => undefined);
+      };
+      patch(0);
+    },
+    [publishHinglish],
+  );
+
+  /**
+   * Open one Gnani relay per audio source, next to Deepgram. Enabled only when
+   * Deepgram is live: without its speaker ids there is nothing to attribute the
+   * improved text to, so no enhancement is attempted on other engines.
+   */
+  const startHinglishFor = useCallback(
+    (wanted: ('mic' | 'tab')[], config: AppConfig | null) => {
+      const settings = config?.hinglish;
+      if (!settings?.available || engineRef.current !== 'deepgram') return;
+
+      for (const source of wanted) {
+        if (!settings.sources.includes(source) || hinglishRef.current[source]) continue;
+        const channel: Channel = source === 'mic' ? 'you' : 'guest';
+        hinglishStatesRef.current[source] = 'connecting';
+        const stream = new HinglishStream(channel, {
+          onState: (state, detail) => {
+            hinglishStatesRef.current[source] = state;
+            if (detail) hinglishDetailRef.current = detail;
+            publishHinglish();
+          },
+          onTranscript: (utterance) => applyHinglish(channel, utterance),
+        });
+        hinglishRef.current[source] = stream;
+        void stream.open().catch(() => undefined);
+      }
+
+      publishHinglish();
+    },
+    [applyHinglish, publishHinglish],
+  );
 
   /**
    * Attach a recognizer to a microphone that was added after the recording
@@ -198,6 +304,10 @@ export function useRecording() {
       reset();
       setRecorderState('starting');
       configRef.current = config;
+      if (config?.hinglish && !config.hinglish.available) {
+        hinglishDetailRef.current = 'no GNANI_API_KEY on the server';
+        setHinglish({ state: 'off', enhanced: 0, detail: 'no GNANI_API_KEY on the server' });
+      }
       optionsRef.current = { noise: options.noise ?? 'auto', deviceId: options.deviceId ?? null };
 
       const handlers: SttHandlers = {
@@ -212,10 +322,13 @@ export function useRecording() {
           stableRef.current = { ...stableRef.current, [speaker]: '' };
           setInterim(interimRef.current);
           setInterimStable(stableRef.current);
+          // Source and speaker are separate: the tab is one audio source that
+          // may contain several voices, each with its own stable id.
           const line: TranscriptLine = {
             id: crypto.randomUUID(),
             speaker,
             ...(typeof sid === 'number' ? { sid } : {}),
+            speakerId: speakerIdFor(speaker === 'you' ? 'mic' : 'tab', sid),
             text,
             start: Math.max(0, Math.round(startSec * 10) / 10),
           };
@@ -273,8 +386,15 @@ export function useRecording() {
 
       const captureHandlers = {
         onChunk: (source: CaptureSource, chunk: ArrayBuffer) => {
-          if (source === 'mic') micStreamRef.current?.send(chunk);
-          else guestStreamRef.current?.send(chunk);
+          // The same processed frame goes to both engines: no extra copy, and a
+          // Gnani stall never blocks Deepgram or the capture graph.
+          if (source === 'mic') {
+            micStreamRef.current?.send(chunk);
+            hinglishRef.current.mic?.send(chunk);
+          } else {
+            guestStreamRef.current?.send(chunk);
+            hinglishRef.current.tab?.send(chunk);
+          }
         },
         onLevel: (source: CaptureSource, level: number) => {
           setLevels((previous) => ({ ...previous, [source === 'mic' ? 'you' : 'guest']: level }));
@@ -387,9 +507,11 @@ export function useRecording() {
             micStreamRef.current = micStream;
           }
           if (started.tab) {
+            // Diarization on the tab too: one shared tab can hold several
+            // remote participants, and each should keep its own voice id.
             const guestStream: DeepgramStream | AssemblyAiStream =
               provider === 'deepgram'
-                ? new DeepgramStream('guest', token, handlers)
+                ? new DeepgramStream('guest', token, handlers, { diarize: true })
                 : new AssemblyAiStream('guest', token, handlers);
             await guestStream.open();
             guestStreamRef.current = guestStream;
@@ -397,6 +519,13 @@ export function useRecording() {
 
           engineRef.current = provider;
           setEngine(provider);
+
+          if (provider === 'deepgram') {
+            const enhanced: ('mic' | 'tab')[] = [];
+            if (started.mic) enhanced.push('mic');
+            if (started.tab) enhanced.push('tab');
+            startHinglishFor(enhanced, config);
+          }
           return;
         } catch (streamError) {
           micStreamRef.current?.close();
@@ -451,7 +580,7 @@ export function useRecording() {
         setNotice('The tab is being recorded, but without a cloud speech key only the microphone is transcribed, so every line is labelled you.');
       }
     },
-    [reset, setRecorderState, startTimer, teardown],
+    [reset, setRecorderState, startHinglishFor, startTimer, teardown],
   );
 
   /** Add the microphone back to a live recording without touching the tab. */
@@ -473,6 +602,7 @@ export function useRecording() {
 
       sourcesRef.current = { ...sourcesRef.current, mic: true };
       setSources((previous) => ({ ...previous, mic: true }));
+      startHinglishFor(['mic'], configRef.current);
       setMicProcessing(processing);
       setMicLost(false);
       setMicHealth('idle');
@@ -484,7 +614,7 @@ export function useRecording() {
     } finally {
       micRetryingRef.current = false;
     }
-  }, [attachMicStream]);
+  }, [attachMicStream, startHinglishFor]);
 
   const toggleMonitor = useCallback((on: boolean) => {
     const capture = captureRef.current;
@@ -506,7 +636,7 @@ export function useRecording() {
 
     const session = sessionRef.current;
     const carryOver: TranscriptLine[] = [];
-    for (const speaker of ['you', 'guest'] as Speaker[]) {
+    for (const speaker of ['you', 'guest'] as Channel[]) {
       const text = interimRef.current[speaker]?.trim();
       if (!text) continue;
       const line: TranscriptLine = {
@@ -622,6 +752,7 @@ export function useRecording() {
     micRetry,
     micProcessing,
     monitoring,
+    hinglish,
     start,
     retryMic,
     toggleMonitor,

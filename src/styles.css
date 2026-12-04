@@ -1949,3 +1949,112 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- speakers ---------- */
+
+.speaker-note {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(157, 180, 255, 0.2);
+  border-radius: 10px;
+  background: rgba(157, 180, 255, 0.06);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #c3ccdd;
+}
+
+.speakers {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.speaker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.speaker-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.speaker-name {
+  max-width: 240px;
+  padding: 2px 0;
+  border: none;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.speaker-name:focus {
+  outline: none;
+  border-bottom-color: var(--lime);
+}
+
+.speaker-meta {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--faint);
+}
+
+.speaker-merge {
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+}
+
+.speaker-undo {
+  margin-top: 12px;
+  padding: 6px 12px;
+  font-size: 11px;
+}
+
+select.chip-select {
+  appearance: none;
+  -webkit-appearance: none;
+  max-width: 118px;
+  padding-right: 18px;
+  font-family: inherit;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position:
+    calc(100% - 9px) calc(50% - 1px),
+    calc(100% - 5px) calc(50% - 1px);
+  background-size:
+    4px 4px,
+    4px 4px;
+  background-repeat: no-repeat;
+}
+
+select.chip-select option {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}

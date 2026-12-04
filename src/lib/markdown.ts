@@ -1,11 +1,14 @@
 import type { MeetingNotes } from '../../shared/types';
-import { dateLabel, diarizedMic, durationLabel, lineLabel, mmss } from './format';
+import { dateLabel, durationLabel, lineLabel, mmss } from './format';
 
 export function notesToMarkdown(notes: MeetingNotes): string {
   const rows: string[] = [];
 
   rows.push(`# ${notes.title}`, '');
   rows.push(`${dateLabel(notes.createdAt)} · ${durationLabel(notes.durationSec)}`);
+  if (notes.speakers.length > 0) {
+    rows.push(`Speakers: ${notes.speakers.map((speaker) => speaker.name).join(', ')}`);
+  }
   rows.push('');
 
   if (notes.summary.length > 0) {
@@ -36,9 +39,10 @@ export function notesToMarkdown(notes: MeetingNotes): string {
   rows.push('');
 
   rows.push('## Transcript', '');
-  const diarized = diarizedMic(notes.lines);
   for (const line of notes.lines) {
-    rows.push(`**${mmss(line.start)} · ${lineLabel(line, diarized)}** ${line.text}`);
+    // Renames are resolved at export time, so the file always carries the
+    // latest names rather than the labels the engine produced.
+    rows.push(`**${lineLabel(line, notes.speakers)} (${mmss(line.start)}):** ${line.text}`);
     rows.push('');
   }
 

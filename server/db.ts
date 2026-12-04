@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
-import type { ActionTask, MeetingNotes, NoteSummary, SttEngine, TaskStatus } from '../shared/types';
+import type { ActionTask, MeetingNotes, NoteSummary, SpeakerMerge, SttEngine, TaskStatus } from '../shared/types';
+import { buildSpeakers, lineSpeakerId } from '../shared/speakers';
 import { normalizeTasks } from './tasks';
 
 const dataDir = new URL('../.data/', import.meta.url).pathname;
@@ -65,7 +66,21 @@ function hydrate(payload: string): MeetingNotes | null {
 
   const tasks = normalizeTasks(raw.tasks, raw.actions);
   delete raw.actions;
-  return { ...(raw as unknown as MeetingNotes), tasks };
+
+  // Notes written before speaker identity existed get ids derived from their
+  // source and diarization index, without rewriting the stored payload.
+  const lines = Array.isArray(raw.lines) ? (raw.lines as MeetingNotes['lines']) : [];
+  for (const line of lines) {
+    if (!line || typeof line !== 'object') continue;
+    if (!line.speakerId) line.speakerId = lineSpeakerId(line);
+  }
+
+  const speakers = buildSpeakers(lines, raw.speakers);
+  const merges = Array.isArray(raw.merges)
+    ? (raw.merges as SpeakerMerge[]).filter((merge) => merge && typeof merge.id === 'string' && merge.from)
+    : [];
+
+  return { ...(raw as unknown as MeetingNotes), tasks, speakers, merges, lines };
 }
 
 export function getNotes(id: string): MeetingNotes | null {
@@ -142,6 +157,7 @@ export function listNotes(query = ''): NoteSummary[] {
 
     const lines = Array.isArray(notes.lines) ? notes.lines : [];
     const tasks = notes.tasks;
+    const speakers = notes.speakers;
     let snippet: string | null = null;
     let matches = 0;
 
@@ -151,6 +167,7 @@ export function listNotes(query = ''): NoteSummary[] {
         ...(notes.summary ?? []),
         ...(notes.decisions ?? []),
         ...tasks.map((task) => task.text),
+        ...speakers.map((speaker) => speaker.name),
         ...lines.map((line) => line.text),
       ];
       for (const field of fields) {
@@ -177,6 +194,7 @@ export function listNotes(query = ''): NoteSummary[] {
       lineCount: lines.length,
       decisionCount: notes.decisions?.length ?? 0,
       actionCount: tasks.length,
+      speakerCount: speakers.length,
       doneCount: tasks.filter((task) => task.status === 'done').length,
       preview,
       snippet,

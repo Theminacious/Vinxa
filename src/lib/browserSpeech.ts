@@ -1,4 +1,4 @@
-import type { Speaker } from '../../shared/types';
+import type { Channel } from '../../shared/types';
 import type { SttHandlers, SttStream } from './stt';
 
 type ResultLike = { isFinal: boolean; 0?: { transcript?: string } };
@@ -167,4 +167,4 @@ export class BrowserSpeechStream implements SttStream {
   }
 }
 
-export type BrowserSpeaker = Speaker;
+export type BrowserSpeaker = Channel;
