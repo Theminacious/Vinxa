@@ -2,18 +2,62 @@ export type Speaker = 'you' | 'guest';
 
 export type TranscriptLine = {
   id: string;
+  /** Which audio source the line came from. Not the same thing as its speaker. */
   speaker: Speaker;
   /**
-   * Diarization index for microphone audio. Present only when Deepgram heard
-   * more than one voice on the mic; the UI turns it into "Speaker 1", "Speaker 2".
+   * Provider diarization index within its own stream. Present when the engine
+   * separated voices; a number alone is never turned into a person's name.
    */
   sid?: number;
+  /** Stable meeting-wide identity, e.g. "mic-0", "tab-2". */
+  speakerId?: string;
   text: string;
   /** Seconds from the start of the recording. */
   start: number;
 };
 
 export type MeetingSources = { mic: boolean; tab: boolean };
+
+export type SpeakerSource = 'mic' | 'tab' | 'unknown';
+
+/**
+ * A person (or at least a consistent voice) in the meeting. `diarized` says the
+ * engine actually separated this voice from others in the same stream; a source
+ * label like "Guest" is not evidence of a distinct speaker.
+ */
+export type Speaker = {
+  id: string;
+  name: string;
+  source: SpeakerSource;
+  diarized: boolean;
+  /** Someone typed this name, so re-derivation must never overwrite it. */
+  isNamed: boolean;
+};
+
+/** Remembered so a merge can be undone without guessing. */
+export type SpeakerMerge = {
+  id: string;
+  from: Speaker;
+  intoId: string;
+  lineIds: string[];
+  at: number;
+};
+
+export type TaskStatus = 'pending' | 'progress' | 'done';
+
+/**
+ * An action item turned into something that can be tracked after the meeting:
+ * who owns it, when it is due, and where it stands.
+ */
+export type ActionTask = {
+  id: string;
+  text: string;
+  /** Named person, or null when the transcript never said who. */
+  owner: string | null;
+  /** The due date as it was said ("Friday", "October 14"), or null. */
+  due: string | null;
+  status: TaskStatus;
+};
 
 export type SttEngine = 'deepgram' | 'assemblyai' | 'local' | 'browser' | 'demo';
 
@@ -26,9 +70,30 @@ export type MeetingNotes = {
   engine: SttEngine;
   summary: string[];
   decisions: string[];
-  actions: string[];
+  tasks: ActionTask[];
+  speakers: Speaker[];
+  merges?: SpeakerMerge[];
   lines: TranscriptLine[];
   summarySource: 'llm' | 'heuristic';
+};
+
+/**
+ * A recording in progress, saved line by line so a crash cannot take the whole
+ * transcript with it. Only the transcript is stored — never audio.
+ */
+export type RecordingSession = {
+  id: string;
+  startedAt: number;
+  updatedAt: number;
+  /** Lines saved so far. */
+  lineCount: number;
+  /** First saved line, so the recovery prompt can identify the meeting. */
+  preview: string;
+  durationSec: number;
+  sources: MeetingSources;
+  engine: SttEngine;
+  /** Set once the notes exist, so a retried finalize returns the same note. */
+  noteId: string | null;
 };
 
 /** One row in the archive / search results. */
@@ -42,6 +107,8 @@ export type NoteSummary = {
   lineCount: number;
   decisionCount: number;
   actionCount: number;
+  speakerCount: number;
+  doneCount: number;
   preview: string;
   /** Text around the first keyword hit, or null when not searching. */
   snippet: string | null;

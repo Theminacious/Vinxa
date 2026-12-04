@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { MeetingNotes } from '../../shared/types';
+import type { ActionTask, MeetingNotes, TaskStatus } from '../../shared/types';
 import { dateLabel, diarizedMic, durationLabel, lineLabel, mmss, slugify } from '../lib/format';
 import { notesToMarkdown } from '../lib/markdown';
 import { Brand } from './Brand';
@@ -17,6 +17,7 @@ export function Notes({ id, initial, onNew, onDeleted }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<'link' | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [taskError, setTaskError] = useState<string | null>(null);
 
   useEffect(() => {
     if (notes) return;
@@ -102,6 +103,31 @@ export function Notes({ id, initial, onNew, onDeleted }: Props) {
     onDeleted();
   };
 
+  // Optimistic: the row changes at once, and reverts if the write fails.
+  const patchTask = async (
+    task: ActionTask,
+    patch: { status?: TaskStatus; owner?: string | null; due?: string | null },
+  ) => {
+    const before = notes;
+    setTaskError(null);
+    setNotes({ ...notes, tasks: notes.tasks.map((item) => (item.id === task.id ? { ...item, ...patch } : item)) });
+
+    try {
+      const response = await fetch(`/api/notes/${notes.id}/tasks/${task.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!response.ok) throw new Error('save');
+      setNotes((await response.json()) as MeetingNotes);
+    } catch {
+      setNotes(before);
+      setTaskError('That change could not be saved. Check that the server is running, then try again.');
+    }
+  };
+
+  const doneCount = notes.tasks.filter((task) => task.status === 'done').length;
+
   return (
     <div className="shell notes-shell">
       <header className="topbar">
@@ -115,11 +141,12 @@ export function Notes({ id, initial, onNew, onDeleted }: Props) {
       </header>
 
       {deleteError && <p className="field-error notice-error">{deleteError}</p>}
+      {taskError && <p className="field-error notice-error">{taskError}</p>}
 
       <article className="doc">
         <div className="doc-head">
           <p className="eyebrow">
-            Shared notes · read only{notes.engine === 'demo' ? ' · sample transcript' : ''}
+            Shared notes · transcript read only{notes.engine === 'demo' ? ' · sample transcript' : ''}
           </p>
           <h1>{notes.title}</h1>
           <p className="meta">
@@ -168,13 +195,83 @@ export function Notes({ id, initial, onNew, onDeleted }: Props) {
         </section>
 
         <section className="block">
-          <h2>Action items</h2>
-          {notes.actions.length > 0 ? (
-            <ul className="actions">
-              {notes.actions.map((item, index) => (
-                <li key={index}>
-                  <span className="action-box" aria-hidden="true" />
-                  {item}
+          <h2>
+            Action items
+            {notes.tasks.length > 0 && (
+              <span className="task-count">
+                {' '}
+                {doneCount} of {notes.tasks.length} done
+              </span>
+            )}
+          </h2>
+          {notes.tasks.length > 0 ? (
+            <ul className="tasks">
+              {notes.tasks.map((task) => (
+                <li className={`task ${task.status}`} key={task.id}>
+                  <span className="task-box" aria-hidden="true">
+                    {task.status === 'done' ? '✓' : task.status === 'progress' ? '–' : ''}
+                  </span>
+                  <div className="task-body">
+                    <p>{task.text}</p>
+                    <div className="task-meta">
+                      <label className="task-field">
+                        <span>Owner</span>
+                        <input
+                          defaultValue={task.owner ?? ''}
+                          placeholder="Unassigned"
+                          maxLength={60}
+                          spellCheck={false}
+                          aria-label={`Owner for: ${task.text}`}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') event.currentTarget.blur();
+                            if (event.key === 'Escape') {
+                              event.currentTarget.value = task.owner ?? '';
+                              event.currentTarget.blur();
+                            }
+                          }}
+                          onBlur={(event) => {
+                            const next = event.currentTarget.value.trim();
+                            if (next === (task.owner ?? '')) return;
+                            void patchTask(task, { owner: next || null });
+                          }}
+                        />
+                      </label>
+                      <label className="task-field">
+                        <span>Due</span>
+                        <input
+                          defaultValue={task.due ?? ''}
+                          placeholder="No date"
+                          maxLength={60}
+                          spellCheck={false}
+                          aria-label={`Due date for: ${task.text}`}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') event.currentTarget.blur();
+                            if (event.key === 'Escape') {
+                              event.currentTarget.value = task.due ?? '';
+                              event.currentTarget.blur();
+                            }
+                          }}
+                          onBlur={(event) => {
+                            const next = event.currentTarget.value.trim();
+                            if (next === (task.due ?? '')) return;
+                            void patchTask(task, { due: next || null });
+                          }}
+                        />
+                      </label>
+                      <select
+                        className={`task-status ${task.status}`}
+                        value={task.status}
+                        aria-label={`Status for: ${task.text}`}
+                        onChange={(event) =>
+                          void patchTask(task, { status: event.currentTarget.value as TaskStatus })
+                        }
+                      >
+                        <option value="pending">Pending</option>
+                        <option value="progress">In progress</option>
+                        <option value="done">Done</option>
+                      </select>
+                    </div>
+                  </div>
                 </li>
               ))}
             </ul>

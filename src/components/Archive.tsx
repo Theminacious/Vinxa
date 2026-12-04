@@ -108,7 +108,9 @@ export function Archive({ onOpen }: Props) {
                     {dateLabel(note.createdAt)} <span className="dot-sep" /> {durationLabel(note.durationSec)}{' '}
                     <span className="dot-sep" /> {note.lineCount} lines
                     {note.actionCount > 0
-                      ? ` · ${note.actionCount} ${note.actionCount === 1 ? 'action' : 'actions'}`
+                      ? note.doneCount > 0
+                        ? ` · ${note.doneCount}/${note.actionCount} done`
+                        : ` · ${note.actionCount} ${note.actionCount === 1 ? 'action' : 'actions'}`
                       : ''}
                     {note.engine === 'demo' ? ' · sample' : ''}
                   </span>

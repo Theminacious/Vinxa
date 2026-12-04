@@ -20,8 +20,19 @@ export function notesToMarkdown(notes: MeetingNotes): string {
   rows.push('');
 
   rows.push('## Action items', '');
-  if (notes.actions.length === 0) rows.push('_No action items were captured._');
-  else for (const item of notes.actions) rows.push(`- [ ] ${item}`);
+  if (notes.tasks.length === 0) rows.push('_No action items were captured._');
+  else {
+    for (const task of notes.tasks) {
+      const meta = [
+        task.owner,
+        task.due ? `due ${task.due}` : null,
+        task.status === 'progress' ? 'In progress' : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      rows.push(`- [${task.status === 'done' ? 'x' : ' '}] ${task.text}${meta ? ` — ${meta}` : ''}`);
+    }
+  }
   rows.push('');
 
   rows.push('## Transcript', '');

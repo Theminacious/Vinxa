@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
-import type { MeetingNotes, NoteSummary, SttEngine } from '../shared/types';
+import type { ActionTask, MeetingNotes, NoteSummary, SttEngine, TaskStatus } from '../shared/types';
+import { normalizeTasks } from './tasks';
 
 const dataDir = new URL('../.data/', import.meta.url).pathname;
 mkdirSync(dataDir, { recursive: true });
@@ -49,15 +50,54 @@ export function saveNotes(notes: MeetingNotes): void {
   );
 }
 
+/**
+ * Rows written by older versions hold `actions: string[]` instead of tasks, so
+ * every read repairs the payload on the way out rather than migrating the file.
+ */
+function hydrate(payload: string): MeetingNotes | null {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(payload) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw.id !== 'string') return null;
+
+  const tasks = normalizeTasks(raw.tasks, raw.actions);
+  delete raw.actions;
+  return { ...(raw as unknown as MeetingNotes), tasks };
+}
+
 export function getNotes(id: string): MeetingNotes | null {
   if (!ID_RE.test(id)) return null;
   const row = selectNotes.get(id) as { payload: string } | null;
   if (!row) return null;
-  try {
-    return JSON.parse(row.payload) as MeetingNotes;
-  } catch {
-    return null;
-  }
+  return hydrate(row.payload);
+}
+
+export type TaskPatch = { status?: TaskStatus; owner?: string | null; due?: string | null };
+
+/** One field at a time, so a status click never rewrites anybody else's edit. */
+export function patchTask(id: string, taskId: string, patch: TaskPatch): MeetingNotes | null {
+  const notes = getNotes(id);
+  if (!notes) return null;
+
+  const index = notes.tasks.findIndex((task) => task.id === taskId);
+  if (index === -1) return null;
+
+  const next: ActionTask = {
+    ...notes.tasks[index],
+    ...(patch.status ? { status: patch.status } : {}),
+    ...('owner' in patch ? { owner: patch.owner?.trim() || null } : {}),
+    ...('due' in patch ? { due: patch.due?.trim() || null } : {}),
+  };
+
+  const tasks = notes.tasks.slice();
+  tasks[index] = next;
+
+  const updated: MeetingNotes = { ...notes, tasks };
+  saveNotes(updated);
+  return updated;
 }
 
 /** Hard delete: the row leaves SQLite, there is no soft-delete flag to undo. */
@@ -97,15 +137,11 @@ export function listNotes(query = ''): NoteSummary[] {
   const out: NoteSummary[] = [];
 
   for (const row of rows) {
-    let notes: MeetingNotes;
-    try {
-      notes = JSON.parse(row.payload) as MeetingNotes;
-    } catch {
-      continue;
-    }
-    if (!notes || typeof notes.id !== 'string') continue;
+    const notes = hydrate(row.payload);
+    if (!notes) continue;
 
     const lines = Array.isArray(notes.lines) ? notes.lines : [];
+    const tasks = notes.tasks;
     let snippet: string | null = null;
     let matches = 0;
 
@@ -114,7 +150,7 @@ export function listNotes(query = ''): NoteSummary[] {
         notes.title,
         ...(notes.summary ?? []),
         ...(notes.decisions ?? []),
-        ...(notes.actions ?? []),
+        ...tasks.map((task) => task.text),
         ...lines.map((line) => line.text),
       ];
       for (const field of fields) {
@@ -140,7 +176,8 @@ export function listNotes(query = ''): NoteSummary[] {
       sources: notes.sources ?? { mic: true, tab: false },
       lineCount: lines.length,
       decisionCount: notes.decisions?.length ?? 0,
-      actionCount: notes.actions?.length ?? 0,
+      actionCount: tasks.length,
+      doneCount: tasks.filter((task) => task.status === 'done').length,
       preview,
       snippet,
       matches,

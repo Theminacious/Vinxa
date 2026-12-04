@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { Speaker, SttEngine, TranscriptLine } from '../../shared/types';
 import { diarizedMic, lineLabel, mmss, speakerName } from '../lib/format';
+import type { MicProcessing } from '../lib/capture';
 import type { MicHealth, useRecording } from '../lib/useRecording';
 import { Brand } from './Brand';
 import { Waveform } from './Waveform';
@@ -30,6 +31,21 @@ const HEALTH_HINT: Record<MicHealth, string> = {
   noisy: 'Too noisy — try a headset or a quieter room',
 };
 
+function flag(value: boolean | null, name: string): string {
+  if (value === null) return `${name} not reported`;
+  return value ? `${name} on` : `${name} off`;
+}
+
+/** What Chrome actually applied, rather than what was asked for. */
+function processingLabel(processing: MicProcessing | null): string {
+  if (!processing) return 'Microphone filters: waiting for the device.';
+  return `Mic: ${[
+    flag(processing.echoCancellation, 'echo cancel'),
+    flag(processing.noiseSuppression, 'noise suppression'),
+    flag(processing.autoGainControl, 'auto gain'),
+  ].join(' · ')} · 85 Hz high-pass on · tab audio untouched.`;
+}
+
 type Props = {
   rec: Recorder;
   onStop: () => void;
@@ -53,6 +69,7 @@ export function Live({ rec, onStop, onCancel }: Props) {
   }, [rec.lines.length, interim.you, interim.guest, stable.you, stable.guest]);
 
   const finishing = rec.state === 'finishing';
+  const showSave = rec.engine !== 'demo' && rec.lines.length > 0;
 
   return (
     <div className="shell live-shell">
@@ -68,6 +85,15 @@ export function Live({ rec, onStop, onCancel }: Props) {
             <span className="latency-chip" title="Audio in to text out, rolling average">
               <i>lat</i>
               {rec.latency < 1000 ? `${Math.round(rec.latency)} ms` : `${(rec.latency / 1000).toFixed(1)} s`}
+            </span>
+          )}
+          {showSave && (
+            <span className="save-chip" data-state={rec.save.state} title="Finalized lines are written to the server as they arrive">
+              {rec.save.state === 'saved'
+                ? 'Transcript saved'
+                : rec.save.state === 'saving'
+                  ? 'Saving…'
+                  : `${rec.save.pending} ${rec.save.pending === 1 ? 'line' : 'lines'} not saved`}
             </span>
           )}
         </div>
@@ -87,6 +113,18 @@ export function Live({ rec, onStop, onCancel }: Props) {
       </header>
 
       {rec.notice && <p className="notice">{rec.notice}</p>}
+      {rec.micLost && (
+        <div className="notice notice-action">
+          <span>
+            The microphone stopped — it was unplugged, muted or taken by another app.
+            {rec.sources.tab ? ' The shared tab is still recording.' : ' Nothing is being recorded now.'}
+          </span>
+          <button className="btn-ghost" onClick={() => void rec.retryMic()} disabled={rec.micRetry.busy}>
+            {rec.micRetry.busy ? 'Reconnecting…' : 'Reconnect microphone'}
+          </button>
+        </div>
+      )}
+      {rec.micRetry.error && <p className="field-error notice-error">{rec.micRetry.error}</p>}
       {rec.error && <p className="field-error notice-error">{rec.error}</p>}
       {speechProblem && <p className="field-error notice-error">{speechProblem}</p>}
 
@@ -126,6 +164,7 @@ export function Live({ rec, onStop, onCancel }: Props) {
                 active={rec.sources.mic}
                 health={rec.micHealth}
               />
+              {rec.sources.mic && <p className="rail-tip">{processingLabel(rec.micProcessing)}</p>}
               <StreamMeter label="Shared tab" channel="Guest" level={rec.levels.guest} active={rec.sources.tab} />
             </>
           )}
@@ -145,7 +184,27 @@ export function Live({ rec, onStop, onCancel }: Props) {
           )}
 
           {rec.sources.tab && (
-            <p className="rail-tip">Wear headphones so the shared tab audio does not loop back into the microphone.</p>
+            <div className="rail-card monitor">
+              <div className="meter-head">
+                <h3>Guest audio</h3>
+                <span className="chip guest">Guest</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={rec.monitoring}
+                className="monitor-toggle"
+                data-on={rec.monitoring}
+                onClick={() => rec.toggleMonitor(!rec.monitoring)}
+              >
+                {rec.monitoring ? 'Playing in this room' : 'Captured silently'}
+              </button>
+              <p className="rail-hint">
+                {rec.monitoring
+                  ? 'Headphones required — the microphone can hear the speakers and transcribe the guest twice.'
+                  : 'The tab is transcribed without being played back, so the microphone cannot echo it.'}
+              </p>
+            </div>
           )}
         </aside>
       </div>

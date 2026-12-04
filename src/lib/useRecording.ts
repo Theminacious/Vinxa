@@ -1,13 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppConfig, MeetingNotes, MeetingSources, Speaker, SttEngine, TranscriptLine } from '../../shared/types';
 import { BrowserSpeechStream, hasBrowserSpeech } from './browserSpeech';
-import { AudioCapture, type CaptureResult, type CaptureSource } from './capture';
+import { AudioCapture, describeMicError, type CaptureResult, type CaptureSource, type MicProcessing, type NoiseMode } from './capture';
 import { LocalWhisperStream } from './localWhisper';
+import { TranscriptSession, type SaveState } from './session';
 import { AssemblyAiStream, DeepgramStream, DemoStream, type SttHandlers, type SttState, type SttStream } from './stt';
 
 export type RecorderState = 'idle' | 'starting' | 'live' | 'finishing' | 'error';
 
-export type RecordingOptions = { mic: boolean; tab: boolean };
+export type RecordingOptions = {
+  mic: boolean;
+  tab: boolean;
+  /** Microphone cleanup: ask the browser, insist on it, or leave it alone. */
+  noise?: NoiseMode;
+  deviceId?: string | null;
+  /** Replay the shared tab through the speakers (causes echo; off by default). */
+  monitor?: boolean;
+};
 
 export type StartMode = 'live' | 'sample';
 
@@ -48,6 +57,11 @@ export function useRecording() {
   const [sources, setSources] = useState<MeetingSources>({ mic: false, tab: false });
   const [status, setStatus] = useState<Record<Speaker, SttState>>({ you: 'closed', guest: 'closed' });
   const [statusDetail, setStatusDetail] = useState<Record<Speaker, string | null>>({ you: null, guest: null });
+  const [save, setSave] = useState<{ state: SaveState; pending: number }>({ state: 'saved', pending: 0 });
+  const [micLost, setMicLost] = useState(false);
+  const [micRetry, setMicRetry] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
+  const [micProcessing, setMicProcessing] = useState<MicProcessing | null>(null);
+  const [monitoring, setMonitoring] = useState(false);
 
   const stateRef = useRef<RecorderState>('idle');
   const linesRef = useRef<TranscriptLine[]>([]);
@@ -63,6 +77,12 @@ export function useRecording() {
   const guestStreamRef = useRef<SttStream | null>(null);
   const demoRef = useRef<DemoStream | null>(null);
   const timerRef = useRef<number | null>(null);
+  const sessionRef = useRef<TranscriptSession | null>(null);
+  const configRef = useRef<AppConfig | null>(null);
+  const optionsRef = useRef<{ noise: NoiseMode; deviceId: string | null }>({ noise: 'auto', deviceId: null });
+  const handlersRef = useRef<SttHandlers | null>(null);
+  const captureHandlersRef = useRef<Parameters<AudioCapture['addMic']>[0] | null>(null);
+  const micRetryingRef = useRef(false);
 
   const setRecorderState = useCallback((next: RecorderState) => {
     stateRef.current = next;
@@ -93,7 +113,10 @@ export function useRecording() {
     demoRef.current = null;
     captureRef.current?.stop();
     captureRef.current = null;
+    handlersRef.current = null;
+    captureHandlersRef.current = null;
     setLevels({ you: 0, guest: 0 });
+    setMonitoring(false);
   }, [stopTimer]);
 
   useEffect(
@@ -109,6 +132,7 @@ export function useRecording() {
     stableRef.current = { ...EMPTY_INTERIM };
     micHistoryRef.current = [];
     micHealthRef.current = 'idle';
+    sessionRef.current = null;
     setLines([]);
     setInterim(EMPTY_INTERIM);
     setInterimStable(EMPTY_INTERIM);
@@ -119,12 +143,62 @@ export function useRecording() {
     setNotice(null);
     setStatus({ you: 'closed', guest: 'closed' });
     setStatusDetail({ you: null, guest: null });
+    setSave({ state: 'saved', pending: 0 });
+    setMicLost(false);
+    setMicRetry({ busy: false, error: null });
+    setMicProcessing(null);
+    setMonitoring(false);
+  }, []);
+
+  /**
+   * Attach a recognizer to a microphone that was added after the recording
+   * started. Mirrors the engine chosen at start, and falls back to the on-device
+   * model when the cloud socket refuses — the tab socket is left untouched.
+   */
+  const attachMicStream = useCallback(async (handlers: SttHandlers): Promise<void> => {
+    const engine = engineRef.current;
+
+    if (engine === 'local') {
+      const stream = new LocalWhisperStream('you', handlers);
+      stream.start();
+      micStreamRef.current = stream;
+      return;
+    }
+
+    if (engine === 'browser') {
+      const speech = new BrowserSpeechStream(handlers);
+      if (!speech.start()) throw new Error('Speech recognition could not start in this browser.');
+      micStreamRef.current = speech;
+      return;
+    }
+
+    if (engine !== 'deepgram' && engine !== 'assemblyai') return;
+
+    try {
+      const response = await fetch(`/api/stt/token?provider=${engine}`, { method: 'POST' });
+      if (!response.ok) throw new Error('The speech service did not answer.');
+      const { token } = (await response.json()) as { token: string };
+      const stream =
+        engine === 'deepgram'
+          ? new DeepgramStream('you', token, handlers, { diarize: true })
+          : new AssemblyAiStream('you', token, handlers);
+      await stream.open();
+      micStreamRef.current = stream;
+    } catch (streamError) {
+      if (configRef.current?.local !== true) throw streamError;
+      const fallback = new LocalWhisperStream('you', handlers);
+      fallback.start();
+      micStreamRef.current = fallback;
+      setNotice('The speech service did not answer, so the microphone is back on the on-device engine.');
+    }
   }, []);
 
   const start = useCallback(
     async (options: RecordingOptions, config: AppConfig | null, mode: StartMode = 'live') => {
       reset();
       setRecorderState('starting');
+      configRef.current = config;
+      optionsRef.current = { noise: options.noise ?? 'auto', deviceId: options.deviceId ?? null };
 
       const handlers: SttHandlers = {
         onPartial: (speaker, text, stable) => {
@@ -147,6 +221,8 @@ export function useRecording() {
           };
           linesRef.current = [...linesRef.current, line];
           setLines(linesRef.current);
+          // Crash safety: the line is queued for the server the moment it is final.
+          sessionRef.current?.add(line);
         },
         onStatus: (speaker, next, detail) => {
           setStatus((previous) => ({ ...previous, [speaker]: next }));
@@ -157,6 +233,7 @@ export function useRecording() {
           if (speaker === 'you' || !sourcesRef.current.mic) setLatency(Math.round(ms));
         },
       };
+      handlersRef.current = handlers;
 
       // The sample call is a deliberate demo: no permissions, no capture.
       if (mode === 'sample') {
@@ -213,11 +290,31 @@ export function useRecording() {
         onTabEnded: () => {
           setNotice('The shared tab stopped sharing. The microphone is still recording.');
         },
+        onMicEnded: () => {
+          // Unplugged, muted by the OS, or grabbed by another app: the tab keeps
+          // streaming and the rail offers a retry instead of ending the call.
+          micStreamRef.current?.close();
+          micStreamRef.current = null;
+          sourcesRef.current = { ...sourcesRef.current, mic: false };
+          setSources((previous) => ({ ...previous, mic: false }));
+          setLevels((previous) => ({ ...previous, you: 0 }));
+          setMicLost(true);
+        },
       };
+      captureHandlersRef.current = captureHandlers;
 
       let started: CaptureResult;
       try {
-        started = await capture.start({ mic: options.mic, tab: options.tab }, captureHandlers);
+        started = await capture.start(
+          {
+            mic: options.mic,
+            tab: options.tab,
+            noise: optionsRef.current.noise,
+            deviceId: optionsRef.current.deviceId,
+            monitor: options.monitor === true,
+          },
+          captureHandlers,
+        );
       } catch (captureError) {
         captureRef.current = null;
         setError(captureError instanceof Error ? captureError.message : 'Could not start recording.');
@@ -230,9 +327,29 @@ export function useRecording() {
 
       sourcesRef.current = { mic: started.mic, tab: started.tab };
       setSources({ mic: started.mic, tab: started.tab });
+      setMicProcessing(started.processing);
+      setMonitoring(capture.monitoringTab);
       startedAtRef.current = Date.now();
       setRecorderState('live');
       startTimer();
+
+      // The transcript now has a home on the server before a single line lands.
+      const session = new TranscriptSession(
+        crypto.randomUUID(),
+        () => ({
+          durationSec: Math.max(0, Math.round((Date.now() - startedAtRef.current) / 1000)),
+          sources: sourcesRef.current,
+          engine: engineRef.current,
+        }),
+        (nextState, pending) =>
+          setSave((previous) =>
+            previous.state === nextState && previous.pending === pending
+              ? previous
+              : { state: nextState, pending },
+          ),
+      );
+      sessionRef.current = session;
+      void session.create();
 
       // On-device Whisper: no account, no key, and it hears the shared tab too.
       const attachLocal = () => {
@@ -337,24 +454,69 @@ export function useRecording() {
     [reset, setRecorderState, startTimer, teardown],
   );
 
+  /** Add the microphone back to a live recording without touching the tab. */
+  const retryMic = useCallback(async (): Promise<void> => {
+    const capture = captureRef.current;
+    const handlers = handlersRef.current;
+    const captureHandlers = captureHandlersRef.current;
+    if (!capture || !handlers || !captureHandlers || stateRef.current !== 'live' || micRetryingRef.current) return;
+
+    micRetryingRef.current = true;
+    setMicRetry({ busy: true, error: null });
+
+    try {
+      const { processing, warnings } = await capture.addMic(captureHandlers, {
+        noise: optionsRef.current.noise,
+        deviceId: optionsRef.current.deviceId,
+      });
+      await attachMicStream(handlers);
+
+      sourcesRef.current = { ...sourcesRef.current, mic: true };
+      setSources((previous) => ({ ...previous, mic: true }));
+      setMicProcessing(processing);
+      setMicLost(false);
+      setMicHealth('idle');
+      micHistoryRef.current = [];
+      setNotice(warnings.length > 0 ? warnings.join(' ') : null);
+      setMicRetry({ busy: false, error: null });
+    } catch (error) {
+      setMicRetry({ busy: false, error: describeMicError(error) });
+    } finally {
+      micRetryingRef.current = false;
+    }
+  }, [attachMicStream]);
+
+  const toggleMonitor = useCallback((on: boolean) => {
+    const capture = captureRef.current;
+    if (!capture) return;
+    const ok = capture.setMonitor(on);
+    setMonitoring(ok && on);
+    if (!ok && on) setNotice('The shared tab is no longer available, so its audio cannot be played back.');
+  }, []);
+
   const finish = useCallback(async (): Promise<MeetingNotes | null> => {
     if (stateRef.current !== 'live' && stateRef.current !== 'starting') return null;
 
     setRecorderState('finishing');
     const durationSec = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 1000));
+    const sources = sourcesRef.current;
+    const engine = engineRef.current;
 
     teardown();
 
+    const session = sessionRef.current;
     const carryOver: TranscriptLine[] = [];
     for (const speaker of ['you', 'guest'] as Speaker[]) {
       const text = interimRef.current[speaker]?.trim();
       if (!text) continue;
-      carryOver.push({
+      const line: TranscriptLine = {
         id: crypto.randomUUID(),
         speaker,
         text,
         start: Math.max(0, durationSec - 1),
-      });
+      };
+      carryOver.push(line);
+      session?.add(line);
       interimRef.current = { ...interimRef.current, [speaker]: '' };
       stableRef.current = { ...stableRef.current, [speaker]: '' };
       setInterim(interimRef.current);
@@ -366,38 +528,76 @@ export function useRecording() {
     setLines(finalLines);
 
     if (finalLines.length === 0) {
+      sessionRef.current = null;
+      if (session) {
+        session.close();
+        void session.discard();
+      }
       setError('Nothing was transcribed, so there are no notes to write.');
       setRecorderState('error');
       return null;
     }
 
-    try {
-      const response = await fetch('/api/notes', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          durationSec,
-          sources: sourcesRef.current,
-          engine: engineRef.current,
-          lines: finalLines,
-        }),
-      });
-      if (!response.ok) {
-        const detail = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(detail?.error ?? 'Could not write the notes.');
+    // The sample call has no server session; write it the direct way.
+    if (!session) {
+      try {
+        const response = await fetch('/api/notes', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ durationSec, sources, engine, lines: finalLines }),
+        });
+        if (!response.ok) {
+          const detail = (await response.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(detail?.error ?? 'Could not write the notes.');
+        }
+        const notes = (await response.json()) as MeetingNotes;
+        setRecorderState('idle');
+        return notes;
+      } catch (writeError) {
+        setError(writeError instanceof Error ? writeError.message : 'Could not write the notes.');
+        setRecorderState('error');
+        return null;
       }
-      const notes = (await response.json()) as MeetingNotes;
-      setRecorderState('idle');
-      return notes;
-    } catch (writeError) {
-      setError(writeError instanceof Error ? writeError.message : 'Could not write the notes.');
-      setRecorderState('error');
+    }
+
+    const allSaved = await session.settle();
+    if (!allSaved) {
+      // Stay on the live screen: the queue keeps retrying, and Stop can be
+      // pressed again. Nothing was thrown away.
+      setError(
+        'Some transcript lines could not be saved yet. Vinxa is still retrying — keep this tab open, then press Stop & summarize again. The saved part is already on the server.',
+      );
+      setRecorderState('live');
       return null;
     }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const notes = await session.finalize(durationSec, sources, engine);
+        session.close();
+        sessionRef.current = null;
+        setRecorderState('idle');
+        return notes;
+      } catch (writeError) {
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          continue;
+        }
+        const message = writeError instanceof Error ? writeError.message : 'Could not write the notes.';
+        setError(`${message} The transcript is saved on this server — reload and recover it from the home screen.`);
+        setRecorderState('live');
+        return null;
+      }
+    }
+
+    return null;
   }, [setRecorderState, teardown]);
 
   const cancel = useCallback(() => {
+    const session = sessionRef.current;
+    sessionRef.current = null;
     teardown();
+    if (session) void session.discard();
     reset();
     setRecorderState('idle');
   }, [reset, setRecorderState, teardown]);
@@ -417,7 +617,14 @@ export function useRecording() {
     sources,
     status,
     statusDetail,
+    save,
+    micLost,
+    micRetry,
+    micProcessing,
+    monitoring,
     start,
+    retryMic,
+    toggleMonitor,
     finish,
     cancel,
     reset,

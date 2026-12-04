@@ -86,6 +86,10 @@ export default function App() {
         setNotes(null);
         navigate(`/n/${id}`);
       }}
+      onRecover={(id) => {
+        setNotes(null);
+        navigate(`/n/${id}`);
+      }}
     />
   );
 }
